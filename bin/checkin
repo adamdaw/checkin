@@ -10,17 +10,21 @@
 # it, `end-day` disarms it — so the clock never decides your day; you do.
 #
 # Subcommands:
-#   arm        mark today as active; seed today's habit log
-#   disarm     end today; check-ins stop until next arm
-#   status     print whether today is armed and how many entries logged
-#   log TEXT   append a timestamped row (used by poll; testable directly)
-#   summary    print today's habit-log table
-#   poll       if armed: pop the dialog and log the answer (timer entry)
+#   arm          mark today as active; seed today's habit log
+#   disarm       end today; check-ins stop until next arm
+#   status       print whether today is armed and how many entries logged
+#   log TEXT     append a timestamped row (used by poll; testable directly)
+#   summary      print today's habit-log table
+#   prompt [HH]  print the dialog prompt for the current (or given 24h) hour
+#   poll         if armed: pop the dialog and log the answer (timer entry)
 #
 # Config (optional): ${XDG_CONFIG_HOME:-~/.config}/checkin/config.env
-#   NOTES_DIR     base daily-log folder, default ~/notes (VAULT also
-#                 accepted for backward compatibility)
-#   DAILY_SUBDIR  default 10-Daily
+#   NOTES_DIR           base daily-log folder, default ~/notes (VAULT also
+#                       accepted for backward compatibility)
+#   DAILY_SUBDIR        default 10-Daily
+#   LOG_FILENAME        default habit-log.md
+#   CHECKIN_BASE_PROMPT override the default hourly dialog prompt
+#   CHECKIN_NUDGES      multiline "HH:message" list appended on matching hours
 #
 # Dependency-light: bash and coreutils. The poll dialog uses the OS's native
 # tool — osascript on macOS (built in, no install), zenity on Linux.
@@ -38,6 +42,8 @@ CHECKIN_CONFIG="${CHECKIN_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/checkin/conf
 NOTES_DIR="${NOTES_DIR:-${VAULT:-$HOME/notes}}"
 DAILY_SUBDIR="${DAILY_SUBDIR:-10-Daily}"
 LOG_FILENAME="${LOG_FILENAME:-habit-log.md}"
+CHECKIN_BASE_PROMPT="${CHECKIN_BASE_PROMPT:-$'What happened this past hour?\n(stand up, stretch, drink water 💧)'}"
+CHECKIN_NUDGES="${CHECKIN_NUDGES:-}"
 
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/checkin"
 STATE_FILE="$STATE_DIR/armed"
@@ -90,6 +96,95 @@ entry_count() {
     grep -cE '^\| [0-9]{2}:[0-9]{2} \|' "$f"
 }
 
+trim() {
+    local s="$1"
+    s="${s#"${s%%[![:space:]]*}"}"
+    s="${s%"${s##*[![:space:]]}"}"
+    printf '%s' "$s"
+}
+
+norm_hour() {
+    local h
+    h="$(trim "$1")"
+    case "$h" in
+        [0-9]|[0-9][0-9])
+            h="${h#0}"
+            [ -z "$h" ] && h="0"
+            printf '%s' "$h"
+            ;;
+        *) return 1 ;;
+    esac
+}
+
+build_prompt() {
+    local target_raw="${1:-$(date +%H)}" target prompt line raw_h h msg
+    target="$(norm_hour "$target_raw")" || target="$target_raw"
+    prompt="$CHECKIN_BASE_PROMPT"
+
+    if [ -n "$CHECKIN_NUDGES" ]; then
+        while IFS= read -r line || [ -n "$line" ]; do
+            line="$(trim "$line")"
+            [ -z "$line" ] && continue
+            case "$line" in \#*) continue ;; esac
+            case "$line" in *:*) ;; *) continue ;; esac
+            raw_h="${line%%:*}"
+            msg="$(trim "${line#*:}")"
+            [ -z "$msg" ] && continue
+            h="$(norm_hour "$raw_h")" || continue
+            if [ "$h" = "$target" ]; then
+                prompt="${prompt}"$'\n\n'"→ ${msg}"
+            fi
+        done <<< "$CHECKIN_NUDGES"
+    fi
+    printf '%s\n' "$prompt"
+}
+
+# Portable atomic lockdir with PID-based stale-lock recovery.
+# Returns 0 if acquired, 1 if another live poll owns the lock.
+acquire_lock() {
+    local lockdir="$1" pidfile="$1/pid" old_pid stale=0
+    if mkdir "$lockdir" 2>/dev/null; then
+        printf '%s\n' "$$" > "$pidfile"
+        return 0
+    fi
+
+    if [ -f "$pidfile" ]; then
+        old_pid="$(cat "$pidfile" 2>/dev/null || true)"
+        case "$old_pid" in
+            ''|*[!0-9]*) stale=1 ;;
+            *)
+                if ! kill -0 "$old_pid" 2>/dev/null; then
+                    stale=1
+                fi
+                ;;
+        esac
+    else
+        # Legacy lockdir (no pid file) or crash between mkdir and writing pid.
+        # Only reclaim if older than 1 minute so we never race a fresh mkdir.
+        if [ -n "$(find "$lockdir" -maxdepth 0 -mmin +1 2>/dev/null)" ]; then
+            stale=1
+        fi
+    fi
+
+    if [ "$stale" -eq 1 ]; then
+        rm -rf "$lockdir" 2>/dev/null || true
+        if mkdir "$lockdir" 2>/dev/null; then
+            printf '%s\n' "$$" > "$pidfile"
+            return 0
+        fi
+    fi
+    return 1
+}
+
+release_lock() {
+    local lockdir="$1" pidfile="$1/pid" owner
+    owner="$(cat "$pidfile" 2>/dev/null || true)"
+    if [ "$owner" = "$$" ]; then
+        rm -f "$pidfile" 2>/dev/null || true
+        rmdir "$lockdir" 2>/dev/null || true
+    fi
+}
+
 # --- subcommands -------------------------------------------------------
 
 cmd_arm() {
@@ -130,33 +225,38 @@ cmd_summary() {
     fi
 }
 
+cmd_prompt() {
+    build_prompt "${1:-}"
+}
+
 cmd_poll() {
     is_armed || exit 0   # silent no-op when the day isn't active
 
     # Only one dialog at a time — being away must not stack popups.
-    # Portable atomic lock: mkdir succeeds for exactly one caller. flock is
-    # Linux-only (absent on macOS), where it silently failed the whole poll.
-    # A SIGKILL mid-dialog leaves a stale lockdir; the EXIT trap clears every
-    # normal exit, so only an uncatchable kill would need a manual rmdir.
+    # PID-tracked lockdir automatically recovers if a prior poll was SIGKILLed
+    # or interrupted by a reboot mid-dialog.
     local lockdir="${LOCK_FILE}.d"
-    mkdir "$lockdir" 2>/dev/null || exit 0
+    acquire_lock "$lockdir" || exit 0
     # Expand the path into the trap NOW: lockdir is function-local and would be
     # unbound (set -u) by the time an EXIT trap fires after the function returns.
-    trap "rmdir '$lockdir' 2>/dev/null" EXIT
+    # shellcheck disable=SC2064
+    trap "release_lock '$lockdir'" EXIT
 
-    local prompt=$'What happened this past hour?\n(stand up, stretch, drink water 💧)'
-    local answer
+    local prompt answer
+    prompt="$(build_prompt)"
 
     if [ "$(uname -s)" = Darwin ]; then
-        # macOS: osascript is built in — no Homebrew, no XQuartz. A cancel or
-        # timeout raises an error the `try` swallows, returning "" (same as an
-        # empty OK), so both land as (no response) in append_row.
-        answer="$(osascript 2>/dev/null <<EOF
-try
-  set r to display dialog "$prompt" default answer "" with title "Hourly check-in"
-  return text returned of r
-end try
-return ""
+        # macOS: osascript is built in — no Homebrew, no XQuartz. Pass prompt
+        # via argv so quotes or newlines in custom nudges cannot break syntax.
+        answer="$(osascript - "$prompt" 2>/dev/null <<'EOF'
+on run argv
+  set promptText to item 1 of argv
+  try
+    set r to display dialog promptText default answer "" with title "Hourly check-in"
+    return text returned of r
+  end try
+  return ""
+end run
 EOF
 )"
     else
@@ -164,12 +264,12 @@ EOF
         # display and bus if the unit environment didn't carry them through.
         export DISPLAY="${DISPLAY:-:0}"
         export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=/run/user/$(id -u)/bus}"
-        answer="$(zenity --entry \
+        if ! answer="$(zenity --entry \
             --title="Hourly check-in" \
             --text="$prompt" \
-            --width=440 2>/dev/null)"
-        # rc 0 = OK (answer may be empty); anything else = cancelled/closed.
-        [ $? -eq 0 ] || answer=''
+            --width=440 2>/dev/null)"; then
+            answer=''
+        fi
     fi
     append_row "$answer"
 }
@@ -182,9 +282,10 @@ case "${1:-help}" in
     status)  cmd_status ;;
     log)     shift; cmd_log "${*:-}" ;;
     summary) cmd_summary ;;
+    prompt)  cmd_prompt "${2:-}" ;;
     poll)    cmd_poll ;;
     help|-h|--help)
-        sed -n '3,28p' "$0" | sed 's/^# \{0,1\}//'
+        sed -n '3,31p' "$0" | sed 's/^# \{0,1\}//'
         ;;
     *)
         echo "checkin: unknown command '${1}'. Try 'checkin help'." >&2

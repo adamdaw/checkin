@@ -37,8 +37,9 @@ On Linux the same command works; it installs a systemd user timer and needs
 - **You set the real boundaries.** `start-day` (or `checkin arm`) marks
   the day active; `end-day` (or `checkin disarm`) ends it. When the day
   isn't armed, `checkin poll` exits silently — no popup.
-- **One dialog at a time.** A lockfile means being away from the keyboard
-  can't stack a queue of popups.
+- **One dialog at a time (with stale-lock recovery).** A PID-tracked lockdir
+  means being away from the keyboard can't stack popups, while a dead PID or
+  stale lock left behind by a reboot/SIGKILL is reclaimed automatically.
 - **Output** is `VAULT/10-Daily/<today>/habit-log.md`, a markdown table
   (`| Time | Past hour |`), one row per check-in. Dismissed/empty
   check-ins log `(no response)` so gaps stay visible.
@@ -52,6 +53,7 @@ On Linux the same command works; it installs a systemd user timer and needs
 | `checkin status` | armed? how many entries so far |
 | `checkin log TEXT` | append a row (used by `poll`; directly testable) |
 | `checkin summary` | print today's habit-log table |
+| `checkin prompt [HH]` | print the dialog prompt for the current (or given 24h) hour |
 | `checkin poll` | armed? → pop the dialog and log the answer (timer entry) |
 
 ## Install
@@ -71,9 +73,11 @@ on Linux, a **launchd agent** on macOS (auto-detected via `uname`). The first
 run asks where your daily notes live and writes the config for you.
 
 Config lives at `~/.config/checkin/config.env` — `NOTES_DIR` (the base
-daily-log folder, set during install), `DAILY_SUBDIR`, and `LOG_FILENAME` (the
-per-day log file; its `type:` and heading derive from the name). Defaults:
-`~/notes`, `10-Daily`, and `habit-log.md`. Edit it any time to move the log.
+daily-log folder, set during install), `DAILY_SUBDIR`, `LOG_FILENAME` (the
+per-day log file; its `type:` and heading derive from the name), and optional
+`CHECKIN_NUDGES` (multiline `HH:message` entries appended to the dialog on
+matching 24-hour clock hours). Defaults: `~/notes`, `10-Daily`, and
+`habit-log.md`. Edit it any time to move the log or tune nudges.
 (`VAULT` is still accepted in place of `NOTES_DIR` for older configs.)
 
 ### macOS (launchd)
